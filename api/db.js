@@ -1,14 +1,12 @@
-import { put, get, list, del } from '@vercel/blob';
-import { isAuthed, json } from './_auth.js';
+import { isAuthed, send, readBody, query, blob, guard } from './_auth.js';
 
 const ID = /^[a-zA-Z0-9-]{8,64}$/;
 const VER = /^[a-z0-9]{6,32}$/;
 const pad = (n) => String(n).padStart(5, '0');
-const params = (request) => new URL(request.url).searchParams;
 const chunkPath = (id, ver, n) => `data/${id}/${ver}/${pad(n)}.txt`;
 
-async function readMeta(id) {
-  const r = await get(`meta/${id}.json`, { access: 'private', useCache: false });
+async function readMeta(B, id) {
+  const r = await B.get(`meta/${id}.json`, { access: 'private', useCache: false });
   if (!r || r.statusCode !== 200) return null;
   try {
     return JSON.parse(await new Response(r.stream).text());
@@ -17,12 +15,12 @@ async function readMeta(id) {
   }
 }
 
-async function listData(id) {
+async function listData(B, id) {
   let out = [];
   let cursor;
   let more = true;
   while (more) {
-    const page = await list({ prefix: `data/${id}/`, cursor, limit: 1000 });
+    const page = await B.list({ prefix: `data/${id}/`, cursor, limit: 1000 });
     out = out.concat(page.blobs);
     more = page.hasMore;
     cursor = page.cursor;
@@ -30,36 +28,34 @@ async function listData(id) {
   return out;
 }
 
-// Upload one chunk (a few MB of newline-separated emails) of a new version.
-export async function PUT(request) {
-  if (!isAuthed(request)) return json({ error: 'Not signed in' }, 401);
-  const q = params(request);
+// PUT: upload one chunk (a few MB of newline-separated emails) of a new version.
+async function putChunk(req, res, B) {
+  const q = query(req);
   const id = q.get('id') || '';
   const ver = q.get('ver') || '';
   const n = Number(q.get('n'));
   if (!ID.test(id) || !VER.test(ver) || !Number.isInteger(n) || n < 0 || n > 20000) {
-    return json({ error: 'Bad request' }, 400);
+    return send(res, 400, { error: 'Bad request' });
   }
-  const text = await request.text();
-  if (text.length > 4_000_000) return json({ error: 'Chunk too large' }, 413);
-  await put(chunkPath(id, ver, n), text, {
+  const text = await readBody(req);
+  if (text.length > 4_000_000) return send(res, 413, { error: 'Chunk too large' });
+  await B.put(chunkPath(id, ver, n), text, {
     access: 'private',
     allowOverwrite: true,
     addRandomSuffix: false,
     contentType: 'text/plain; charset=utf-8',
   });
-  return json({ ok: true });
+  send(res, 200, { ok: true });
 }
 
-// Create/rename a database, or finish an upload (body has ver + chunks + count).
-export async function POST(request) {
-  if (!isAuthed(request)) return json({ error: 'Not signed in' }, 401);
-  const id = params(request).get('id') || '';
-  if (!ID.test(id)) return json({ error: 'Bad request' }, 400);
+// POST: create/rename a database, or finish an upload (body has ver + chunks + count).
+async function saveMeta(req, res, B) {
+  const id = query(req).get('id') || '';
+  if (!ID.test(id)) return send(res, 400, { error: 'Bad request' });
   let body = {};
-  try { body = await request.json(); } catch {}
+  try { body = JSON.parse(await readBody(req)); } catch {}
 
-  const existing = await readMeta(id);
+  const existing = await readMeta(B, id);
   const meta = {
     id,
     name: String(body.name ?? existing?.name ?? 'Database').slice(0, 200),
@@ -74,16 +70,16 @@ export async function POST(request) {
     const chunks = Number(body.chunks);
     const count = Number(body.count);
     if (!VER.test(String(body.ver)) || !Number.isInteger(chunks) || chunks < 1 || chunks > 20001 || !Number.isInteger(count) || count < 0) {
-      return json({ error: 'Bad request' }, 400);
+      return send(res, 400, { error: 'Bad request' });
     }
     meta.v = String(body.ver);
     meta.chunks = chunks;
     meta.count = count;
   } else if (!existing) {
-    return json({ error: 'Unknown database' }, 404);
+    return send(res, 404, { error: 'Unknown database' });
   }
 
-  await put(`meta/${id}.json`, JSON.stringify(meta), {
+  await B.put(`meta/${id}.json`, JSON.stringify(meta), {
     access: 'private',
     allowOverwrite: true,
     addRandomSuffix: false,
@@ -93,58 +89,59 @@ export async function POST(request) {
   // After a finished upload, drop every older version's chunks.
   if (body.chunks !== undefined) {
     const keep = `data/${id}/${meta.v}/`;
-    const stale = (await listData(id)).filter((b) => !b.pathname.startsWith(keep)).map((b) => b.pathname);
-    if (stale.length) await del(stale);
+    const stale = (await listData(B, id)).filter((b) => !b.pathname.startsWith(keep)).map((b) => b.pathname);
+    if (stale.length) await B.del(stale);
   }
-  return json(meta);
+  send(res, 200, meta);
 }
 
-// Stream a database back as newline-separated emails.
-export async function GET(request) {
-  if (!isAuthed(request)) return json({ error: 'Not signed in' }, 401);
-  const id = params(request).get('id') || '';
-  if (!ID.test(id)) return json({ error: 'Bad request' }, 400);
-  const meta = await readMeta(id);
-  if (!meta || !meta.v) return json({ error: 'Not found' }, 404);
+// GET: stream a database back as newline-separated emails.
+async function download(req, res, B) {
+  const id = query(req).get('id') || '';
+  if (!ID.test(id)) return send(res, 400, { error: 'Bad request' });
+  const meta = await readMeta(B, id);
+  if (!meta || !meta.v) return send(res, 404, { error: 'Not found' });
 
-  const total = meta.chunks;
-  const enc = new TextEncoder();
-  let i = 0;
-  let reader = null;
+  // Fetch the first chunk before sending headers so a missing file is a clean error.
+  const first = meta.chunks > 0 ? await B.get(chunkPath(id, meta.v, 0), { access: 'private' }) : null;
+  if (meta.chunks > 0 && (!first || first.statusCode !== 200)) return send(res, 500, { error: 'Missing data chunk 0' });
 
-  const stream = new ReadableStream({
-    async pull(controller) {
-      for (;;) {
-        if (!reader) {
-          if (i >= total) { controller.close(); return; }
-          const r = await get(chunkPath(id, meta.v, i), { access: 'private' });
-          if (!r || r.statusCode !== 200) { controller.error(new Error('Missing chunk ' + i)); return; }
-          if (i > 0) controller.enqueue(enc.encode('\n'));
-          i++;
-          reader = r.stream.getReader();
-        }
-        const { value, done } = await reader.read();
-        if (done) { reader = null; continue; }
-        controller.enqueue(value);
-        return;
-      }
-    },
-  });
+  res.statusCode = 200;
+  res.setHeader('content-type', 'text/plain; charset=utf-8');
+  res.setHeader('cache-control', 'private, no-store');
+  res.setHeader('x-content-type-options', 'nosniff');
 
-  return new Response(stream, {
-    headers: {
-      'content-type': 'text/plain; charset=utf-8',
-      'cache-control': 'private, no-store',
-      'x-content-type-options': 'nosniff',
-    },
-  });
+  for (let i = 0; i < meta.chunks; i++) {
+    const r = i === 0 ? first : await B.get(chunkPath(id, meta.v, i), { access: 'private' });
+    if (!r || r.statusCode !== 200) throw new Error('Missing data chunk ' + i);
+    if (i > 0) res.write('\n');
+    const reader = r.stream.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!res.write(value)) await new Promise((ok) => res.once('drain', ok));
+    }
+  }
+  res.end();
 }
 
-export async function DELETE(request) {
-  if (!isAuthed(request)) return json({ error: 'Not signed in' }, 401);
-  const id = params(request).get('id') || '';
-  if (!ID.test(id)) return json({ error: 'Bad request' }, 400);
-  const files = (await listData(id)).map((b) => b.pathname);
-  await del([`meta/${id}.json`, ...files]);
-  return json({ ok: true });
+// DELETE: remove a database and all of its chunks.
+async function remove(req, res, B) {
+  const id = query(req).get('id') || '';
+  if (!ID.test(id)) return send(res, 400, { error: 'Bad request' });
+  const files = (await listData(B, id)).map((b) => b.pathname);
+  await B.del([`meta/${id}.json`, ...files]);
+  send(res, 200, { ok: true });
 }
+
+export default guard(async (req, res) => {
+  if (!isAuthed(req)) return send(res, 401, { error: 'Not signed in' });
+  const B = await blob();
+  switch (req.method) {
+    case 'PUT': return putChunk(req, res, B);
+    case 'POST': return saveMeta(req, res, B);
+    case 'GET': return download(req, res, B);
+    case 'DELETE': return remove(req, res, B);
+    default: return send(res, 405, { error: 'Method not allowed' });
+  }
+});
