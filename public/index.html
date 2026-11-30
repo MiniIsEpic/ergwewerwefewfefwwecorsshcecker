@@ -59,7 +59,7 @@ th{color:var(--mu);font-weight:600;font-size:13px}
 <button id="run">Cross-check</button>
 <label class="opt"><input type="checkbox" id="gm"> Treat Gmail dots and +tags as the same address</label>
 </div>
-<div class="row" style="margin-bottom:16px"><span class="cnt" id="store"></span><button class="ghost" id="clr">Delete all saved data</button></div>
+<div class="row" style="margin-bottom:16px"><span class="cnt" id="store"></span><button class="ghost hidden" id="refresh">Refresh from cloud</button><button class="ghost" id="clr">Delete all saved data</button></div>
 
 <div id="out" class="hidden">
 <div class="stats" id="stats"></div>
@@ -96,7 +96,7 @@ const BAD=new Set(['png','jpg','jpeg','gif','svg','webp','css','js','json','html
 const LIM=20000; // pasted/small text kept editable up to this many characters
 const CHUNK=3000000; // characters per cloud upload request (server limit is ~4.5 MB)
 const $=id=>document.getElementById(id);
-let dbs=[],uid=0,nameN=0,map=new Map(),rows=[],primaryId=null,prim=null,DB=null,storeOk=false,mode='local';
+let dbs=[],uid=0,nameN=0,map=new Map(),rows=[],primaryId=null,prim=null,DB=null,storeOk=false,mode='local',busy=0,syncing=false;
 const status=m=>{$('status').textContent=m||''};
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
@@ -266,12 +266,15 @@ async function syncCloud(d,withEmails){
   }
 }
 async function persist(d,withEmails){
-  await persistLocal(d,withEmails);
-  if(mode==='cloud')await syncCloud(d,withEmails);
+  busy++;
+  try{
+    await persistLocal(d,withEmails);
+    if(mode==='cloud')await syncCloud(d,withEmails);
+  }finally{busy--}
 }
 function later(d,withEmails){
   clearTimeout(d._t);d._w=d._w||withEmails;
-  d._t=setTimeout(()=>{const w=d._w;d._w=false;persist(d,w)},mode==='cloud'?2000:400);
+  d._t=setTimeout(()=>{d._t=0;const w=d._w;d._w=false;persist(d,w)},mode==='cloud'?2000:400);
 }
 async function removeDb(d){
   if(mode==='cloud'&&d.v){
@@ -287,6 +290,10 @@ function newDb(name){
 }
 function addDb(){const d=newDb();dbs.push(d);render();persist(d,true)}
 async function ingest(d,files){
+  busy++;
+  try{await ingest2(d,files)}finally{busy--}
+}
+async function ingest2(d,files){
   for(const f of files){
     if(!d.big&&f.size+d.text.length<=LIM){
       const t=await f.text();
@@ -424,12 +431,48 @@ async function loadLocal(){
   }catch(e){status('Could not load saved databases: '+(e&&e.message||e))}
   uid=dbs.reduce((m,d)=>Math.max(m,Number(d.id)||0),0);
 }
+const cloudDb=(s,on)=>({id:s.id,name:s.name,on,big:true,text:'',raw:new Set(),emails:null,v:s.v,sname:s.name,count:s.count});
+// Pull in databases other people added/changed/removed since this page loaded.
+async function syncFromCloud(manual){
+  if(mode!=='cloud'||syncing||busy||dbs.some(d=>d._t))return;
+  syncing=true;
+  try{
+    const r=await api('/api/dbs',{cache:'no-store'});
+    if(!r.ok)throw new Error('server returned '+r.status);
+    const srv=(await r.json()).dbs||[];
+    let changed=false;
+    for(const d of [...dbs]){
+      if(d.v&&!srv.some(s=>s.id===d.id)){dbs=dbs.filter(x=>x!==d);if(primaryId===d.id)primaryId=null;await removeLocal(d.id);changed=true}
+    }
+    for(const s of srv){
+      const d=dbs.find(x=>x.id===s.id);
+      if(!d){
+        const nd=cloudDb(s,true);
+        try{await download(nd);dbs.push(nd);changed=true}catch(e){if(e.notAuth)return;status('Could not download "'+s.name+'": '+(e&&e.message||e))}
+      }else{
+        if(d.sname===d.name&&s.name!==d.name){d.name=s.name;d.sname=s.name;changed=true}
+        if(s.v&&s.v!==d.v){
+          const keep={v:d.v,count:d.count};
+          d.v=s.v;d.count=s.count;
+          try{await download(d);changed=true}catch(e){d.v=keep.v;d.count=keep.count;if(e.notAuth)return;status('Could not update "'+s.name+'": '+(e&&e.message||e))}
+        }
+      }
+    }
+    if(changed){
+      // drop untouched blank placeholders once real databases exist
+      if(dbs.some(d=>d.raw.size))dbs=dbs.filter(d=>d.raw.size||d.text.trim()||d.v);
+      render();auto();storeInfo();status('');
+    }else if(manual)status('Already up to date.');
+  }catch(e){
+    if(!e.notAuth&&manual)status('Could not refresh: '+(e&&e.message||e));
+  }finally{syncing=false}
+}
 async function loadCloud(srv){
   const cm=new Map();
   if(storeOk)try{for(const m of (await idbDo(['meta'],'readonly',t=>t.objectStore('meta').getAll())).result||[])cm.set(m.id,m)}catch(e){}
   for(const s of srv){
     const c=cm.get(s.id);
-    const d={id:s.id,name:s.name,on:c?c.on!==false:true,big:true,text:'',raw:new Set(),emails:null,v:s.v,sname:s.name,count:s.count};
+    const d=cloudDb(s,c?c.on!==false:true);
     let ok=false;
     if(c&&c.v===s.v&&storeOk){
       try{const r=await idbDo(['emails'],'readonly',t=>t.objectStore('emails').get(s.id));if(r.result){d.raw=new Set(r.result);ok=true}}catch(e){}
@@ -450,6 +493,7 @@ async function init(){
   $('login').classList.add('hidden');$('app').classList.remove('hidden');
   mode=pr.dbs?'cloud':'local';
   $('clr').textContent=mode==='cloud'?'Sign out':'Delete all saved data';
+  $('refresh').classList.toggle('hidden',mode!=='cloud');
   $('note').dataset.mode=mode;
   try{const s=JSON.parse(localStorage.getItem('dbx-settings')||'{}');$('gm').checked=!!s.gm;primaryId=s.primaryId??null}catch(e){}
   if(DB){try{DB.close()}catch(e){}DB=null}
@@ -490,6 +534,10 @@ $('clr').onclick=async()=>{
   await wipe();
   uid=0;nameN=0;$('out').classList.add('hidden');addDb();addDb();storeInfo();
 };
+$('refresh').onclick=()=>{status('Checking cloud storage…');syncFromCloud(true)};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncFromCloud()});
+window.addEventListener('focus',()=>syncFromCloud());
+setInterval(()=>{if(!document.hidden)syncFromCloud()},30000);
 $('run').onclick=run;$('look').onclick=look;$('exp').onclick=exp;
 $('q').onkeydown=e=>{if(e.key==='Enter')look()};
 let tm;const dl=()=>{clearTimeout(tm);tm=setTimeout(list,200)};$('flt').oninput=dl;$('min').oninput=dl;
