@@ -1,5 +1,5 @@
-import { clearCookie, json } from './_auth.js';
+import { clearCookie, send, guard } from './_auth.js';
 
-export async function POST() {
-  return json({ ok: true }, 200, { 'set-cookie': clearCookie() });
-}
+export default guard(async (req, res) => {
+  send(res, 200, { ok: true }, { 'set-cookie': clearCookie() });
+});
