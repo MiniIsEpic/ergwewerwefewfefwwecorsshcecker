@@ -1,10 +1,11 @@
-import { list, get } from '@vercel/blob';
-import { isAuthed, json } from './_auth.js';
+import { isAuthed, send, blob, guard } from './_auth.js';
 
 // Lists every saved database (metadata only).
-export async function GET(request) {
-  if (!isAuthed(request)) return json({ error: 'Not signed in' }, 401);
+export default guard(async (req, res) => {
+  if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+  if (!isAuthed(req)) return send(res, 401, { error: 'Not signed in' });
 
+  const { list, get } = await blob();
   const dbs = [];
   let cursor;
   let more = true;
@@ -21,5 +22,5 @@ export async function GET(request) {
     cursor = page.cursor;
   }
   dbs.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  return json({ dbs });
-}
+  send(res, 200, { dbs });
+});
