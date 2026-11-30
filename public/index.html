@@ -203,7 +203,11 @@ async function probe(){
     const isJson=(r.headers.get('content-type')||'').includes('json');
     if(r.status===401&&isJson)return{login:true};
     if(r.ok&&isJson)return{dbs:(await r.json()).dbs||[]};
-    if(r.status>=500)return{error:'Cloud storage returned an error ('+r.status+'). Check the Blob store and APP_PASSWORD settings. Using this device only for now.'};
+    if(r.status>=500){
+      let why='';
+      try{why=isJson?((await r.json()).error||''):(await r.text()).slice(0,200)}catch(e){}
+      return{error:'Cloud storage error ('+r.status+')'+(why?': '+why:'')+'. Using this device only for now.'};
+    }
   }catch(e){}
   return{};
 }
