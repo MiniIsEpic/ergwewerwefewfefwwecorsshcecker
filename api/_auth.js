@@ -19,9 +19,9 @@ export function makeCookie() {
 export const clearCookie = () =>
   'dbx_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0';
 
-export function isAuthed(request) {
+export function isAuthed(req) {
   if (!process.env.APP_PASSWORD) return false;
-  const m = /(?:^|;\s*)dbx_session=([^;]+)/.exec(request.headers.get('cookie') || '');
+  const m = /(?:^|;\s*)dbx_session=([^;]+)/.exec(req.headers.cookie || '');
   if (!m) return false;
   const [exp, sig] = m[1].split('.');
   if (!exp || !sig || Number(exp) < Date.now()) return false;
@@ -30,8 +30,32 @@ export function isAuthed(request) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export const json = (obj, status = 200, headers = {}) =>
-  new Response(JSON.stringify(obj), {
-    status,
-    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers },
-  });
+export function send(res, status, obj, headers = {}) {
+  res.statusCode = status;
+  res.setHeader('content-type', 'application/json');
+  res.setHeader('cache-control', 'no-store');
+  for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+  res.end(JSON.stringify(obj));
+}
+
+export async function readBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export const query = (req) => new URL(req.url, 'http://localhost').searchParams;
+
+// Loaded only when needed, so sign-in works even if the Blob library has a problem.
+export const blob = () => import('@vercel/blob');
+
+// Wraps a handler so any crash is reported as JSON with the real message.
+export const guard = (fn) => async (req, res) => {
+  try {
+    await fn(req, res);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) send(res, 500, { error: String((e && e.message) || e) });
+    else res.destroy(e instanceof Error ? e : new Error(String(e))); // abort so a cut-off download isn't mistaken for a complete one
+  }
+};
